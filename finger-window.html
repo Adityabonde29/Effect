@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Finger Window</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }
+  #container { position: relative; width: 100vw; height: 100vh; }
+
+  /* Main camera feed - mirrored */
+  #video {
+    position: absolute;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+    display: none;
+  }
+
+  /* Full canvas for base camera */
+  #baseCanvas {
+    position: absolute;
+    width: 100%; height: 100%;
+  }
+
+  /* Effect canvas drawn on top, clipped to window */
+  #effectCanvas {
+    position: absolute;
+    width: 100%; height: 100%;
+    pointer-events: none;
+  }
+
+  /* SVG overlay for the glowing border */
+  #svgOverlay {
+    position: absolute;
+    width: 100%; height: 100%;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" playsinline autoplay muted></video>
+  <canvas id="baseCanvas"></canvas>
+  <canvas id="effectCanvas"></canvas>
+  <svg id="svgOverlay" xmlns="http://www.w3.org/2000/svg"></svg>
+</div>
+
+<!-- MediaPipe Hands -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+const video = document.getElementById('video');
+const baseCanvas = document.getElementById('baseCanvas');
+const effectCanvas = document.getElementById('effectCanvas');
+const svgOverlay = document.getElementById('svgOverlay');
+const baseCtx = baseCanvas.getContext('2d');
+const effectCtx = effectCanvas.getContext('2d');
+
+let W, H;
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  baseCanvas.width = effectCanvas.width = W;
+  baseCanvas.height = effectCanvas.height = H;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// Landmark indices
+const TIP_INDEX = 8;
+const TIP_THUMB = 4;
+
+// Smooth positions
+class Smoother {
+  constructor(alpha = 0.2) { this.alpha = alpha; this.val = null; }
+  update(v) {
+    if (this.val === null) { this.val = v; return v; }
+    this.val = this.val * (1 - this.alpha) + v * this.alpha;
+    return this.val;
+  }
+}
+
+// 4 corners: L-index, L-thumb, R-index, R-thumb
+const smoothers = Array.from({length: 8}, () => ({ x: new Smoother(0.25), y: new Smoother(0.25) }));
+
+// Effect mode cycles
+const EFFECTS = ['pixelate', 'chromatic', 'glitch', 'thermal', 'invert', 'emboss'];
+let effectIdx = 0;
+let effectTimer = 0;
+const EFFECT_DURATION = 180; // frames
+
+// Glitch state
+let glitchOffset = 0;
+
+// Animation frame
+let rafId;
+let lastResults = null;
+
+// Time for animations
+let tick = 0;
+
+// Corner dot positions (smoothed)
+let corners = null; // {lIndex, lThumb, rIndex, rThumb}
+
+function lerpColor(a, b, t) {
+  const ah = parseInt(a.slice(1), 16);
+  const bh = parseInt(b.slice(1), 16);
+  const ar = (ah >> 16) & 0xff, ag = (ah >> 8) & 0xff, ab = ah & 0xff;
+  const br = (bh >> 16) & 0xff, bg = (bh >> 8) & 0xff, bb = bh & 0xff;
+  const r = Math.round(ar + (br - ar) * t);
+  const g = Math.round(ag + (bg - ag) * t);
+  const bl2 = Math.round(ab + (bb - ab) * t);
+  return `rgb(${r},${g},${bl2})`;
+}
+
+function drawLoop() {
+  rafId = requestAnimationFrame(drawLoop);
+  tick++;
+  effectTimer++;
+  if (effectTimer > EFFECT_DURATION) {
+    effectTimer = 0;
+    effectIdx = (effectIdx + 1) % EFFECTS.length;
+  }
+
+  // Draw mirrored camera to base canvas
+  baseCtx.save();
+  baseCtx.translate(W, 0);
+  baseCtx.scale(-1, 1);
+  baseCtx.drawImage(video, 0, 0, W, H);
+  baseCtx.restore();
+
+  effectCtx.clearRect(0, 0, W, H);
+
+  // Update SVG overlay
+  svgOverlay.innerHTML = '';
+
+  if (!corners) return;
+
+  const { lIdx, lThumb, rIdx, rThumb } = corners;
+
+  // Build quad: top-left=lThumb, top-right=rThumb, bottom-right=rIdx, bottom-left=lIdx
+  // Actually: left hand thumb & index, right hand thumb & index
+  // We form rect from the 4 points
+  const pts = [lThumb, lIdx, rIdx, rThumb];
+
+  // Convex hull of 4 points to get proper quad
+  const minX = Math.min(...pts.map(p => p.x));
+  const maxX = Math.max(...pts.map(p => p.x));
+  const minY = Math.min(...pts.map(p => p.y));
+  const maxY = Math.max(...pts.map(p => p.y));
+
+  const rx = minX, ry = minY, rw = maxX - minX, rh = maxY - minY;
+  if (rw < 10 || rh < 10) return;
+
+  // --- Draw effect inside the window ---
+  const currentEffect = EFFECTS[effectIdx];
+
+  // Grab pixel data from base canvas in the rect region
+  const ix = Math.max(0, Math.floor(rx));
+  const iy = Math.max(0, Math.floor(ry));
+  const iw = Math.min(W - ix, Math.ceil(rw));
+  const ih = Math.min(H - iy, Math.ceil(rh));
+
+  if (iw <= 0 || ih <= 0) return;
+
+  let imgData;
+  try {
+    imgData = baseCtx.getImageData(ix, iy, iw, ih);
+  } catch(e) { return; }
+
+  const data = imgData.data;
+  const outData = new ImageData(iw, ih);
+  const out = outData.data;
+
+  if (currentEffect === 'pixelate') {
+    const blockSize = 12;
+    for (let by = 0; by < ih; by += blockSize) {
+      for (let bx = 0; bx < iw; bx += blockSize) {
+        // Sample center pixel
+        const cx = Math.min(bx + Math.floor(blockSize/2), iw-1);
+        const cy = Math.min(by + Math.floor(blockSize/2), ih-1);
+        const ci = (cy * iw + cx) * 4;
+        const r = data[ci], g = data[ci+1], b = data[ci+2];
+        for (let py = by; py < Math.min(by + blockSize, ih); py++) {
+          for (let px = bx; px < Math.min(bx + blockSize, iw); px++) {
+            const oi = (py * iw + px) * 4;
+            out[oi] = r; out[oi+1] = g; out[oi+2] = b; out[oi+3] = 255;
+          }
+        }
+      }
+    }
+  } else if (currentEffect === 'chromatic') {
+    const shift = Math.round(6 + Math.sin(tick * 0.05) * 4);
+    for (let y = 0; y < ih; y++) {
+      for (let x = 0; x < iw; x++) {
+        const oi = (y * iw + x) * 4;
+        const rx2 = Math.max(0, Math.min(iw-1, x - shift));
+        const bx2 = Math.max(0, Math.min(iw-1, x + shift));
+        const ri = (y * iw + rx2) * 4;
+        const bi = (y * iw + bx2) * 4;
+        const gi = (y * iw + x) * 4;
+        out[oi]   = data[ri];
+        out[oi+1] = data[gi+1];
+        out[oi+2] = data[bi+2];
+        out[oi+3] = 255;
+      }
+    }
+  } else if (currentEffect === 'glitch') {
+    // Copy base
+    for (let i = 0; i < data.length; i++) out[i] = data[i];
+    // Random horizontal slices
+    if (tick % 3 === 0) glitchOffset = Math.floor(Math.random() * 30) - 15;
+    const numSlices = 6;
+    for (let s = 0; s < numSlices; s++) {
+      if (Math.random() > 0.5) continue;
+      const sy = Math.floor(Math.random() * ih);
+      const sh = Math.floor(Math.random() * 20) + 4;
+      const dx = Math.floor(Math.random() * 40) - 20;
+      for (let y = sy; y < Math.min(sy + sh, ih); y++) {
+        for (let x = 0; x < iw; x++) {
+          const srcX = Math.max(0, Math.min(iw-1, x - dx));
+          const si = (y * iw + srcX) * 4;
+          const oi2 = (y * iw + x) * 4;
+          out[oi2] = data[si]; out[oi2+1] = data[si+1]; out[oi2+2] = data[si+2]; out[oi2+3] = 255;
+        }
+      }
+    }
+    // Color tint random strips
+    for (let s = 0; s < 3; s++) {
+      const sy = Math.floor(Math.random() * ih);
+      const sh2 = Math.floor(Math.random() * 8) + 2;
+      for (let y = sy; y < Math.min(sy+sh2, ih); y++) {
+        for (let x = 0; x < iw; x++) {
+          const oi2 = (y * iw + x) * 4;
+          out[oi2] = Math.min(255, out[oi2] + 80);
+        }
+      }
+    }
+  } else if (currentEffect === 'thermal') {
+    for (let i = 0; i < iw * ih; i++) {
+      const si = i * 4;
+      const gray = 0.299 * data[si] + 0.587 * data[si+1] + 0.114 * data[si+2];
+      const t = gray / 255;
+      // Thermal palette: black -> purple -> red -> orange -> yellow -> white
+      let r, g, b2;
+      if (t < 0.25) { r = 0; g = 0; b2 = Math.round(t / 0.25 * 180); }
+      else if (t < 0.5) { const tt = (t - 0.25) / 0.25; r = Math.round(tt * 220); g = 0; b2 = Math.round(180 * (1-tt)); }
+      else if (t < 0.75) { const tt = (t - 0.5) / 0.25; r = 220; g = Math.round(tt * 200); b2 = 0; }
+      else { const tt = (t - 0.75) / 0.25; r = 220 + Math.round(tt * 35); g = 200 + Math.round(tt * 55); b2 = Math.round(tt * 255); }
+      out[si] = Math.min(255, r); out[si+1] = Math.min(255, g); out[si+2] = Math.min(255, b2); out[si+3] = 255;
+    }
+  } else if (currentEffect === 'invert') {
+    for (let i = 0; i < iw * ih; i++) {
+      const si = i * 4;
+      const wave = Math.sin(tick * 0.04 + i * 0.0001) * 0.15;
+      out[si]   = Math.min(255, Math.max(0, 255 - data[si]   + wave * 50));
+      out[si+1] = Math.min(255, Math.max(0, 255 - data[si+1] + wave * 30));
+      out[si+2] = Math.min(255, Math.max(0, 255 - data[si+2] + wave * 70));
+      out[si+3] = 255;
+    }
+  } else if (currentEffect === 'emboss') {
+    for (let y = 1; y < ih - 1; y++) {
+      for (let x = 1; x < iw - 1; x++) {
+        const i = (y * iw + x) * 4;
+        const tl = ((y-1)*iw + (x-1)) * 4;
+        const br = ((y+1)*iw + (x+1)) * 4;
+        const dr = (data[tl] + data[tl+1] + data[tl+2]) / 3;
+        const dl = (data[br] + data[br+1] + data[br+2]) / 3;
+        const diff = dl - dr + 128;
+        const v = Math.min(255, Math.max(0, diff));
+        // Tint emboss with shifting hue
+        const hue = (tick * 1.5) % 360;
+        const h2r = hue2rgb(hue);
+        out[i]   = Math.min(255, v * 0.8 + h2r[0] * 0.2);
+        out[i+1] = Math.min(255, v * 0.8 + h2r[1] * 0.2);
+        out[i+2] = Math.min(255, v * 0.8 + h2r[2] * 0.2);
+        out[i+3] = 255;
+      }
+    }
+  }
+
+  effectCtx.putImageData(outData, ix, iy);
+
+  // --- Draw glowing rect border via SVG ---
+  const hue = (tick * 1.2) % 360;
+  const hue2 = (hue + 120) % 360;
+  const hue3 = (hue + 240) % 360;
+
+  const gradId = `grad_${tick % 2}`;
+
+  // Animated corner markers
+  const cornerSize = 18;
+  const cornerThick = 3;
+
+  // Build SVG border
+  const ns = 'http://www.w3.org/2000/svg';
+
+  // Defs for gradient
+  const defs = document.createElementNS(ns, 'defs');
+
+  // Glow filter
+  const filter = document.createElementNS(ns, 'filter');
+  filter.setAttribute('id', 'glow');
+  filter.setAttribute('x', '-50%'); filter.setAttribute('y', '-50%');
+  filter.setAttribute('width', '200%'); filter.setAttribute('height', '200%');
+  const feGaussian = document.createElementNS(ns, 'feGaussianBlur');
+  feGaussian.setAttribute('stdDeviation', '4');
+  feGaussian.setAttribute('result', 'blur');
+  const feMerge = document.createElementNS(ns, 'feMerge');
+  const feMergeNode1 = document.createElementNS(ns, 'feMergeNode');
+  feMergeNode1.setAttribute('in', 'blur');
+  const feMergeNode2 = document.createElementNS(ns, 'feMergeNode');
+  feMergeNode2.setAttribute('in', 'SourceGraphic');
+  feMerge.appendChild(feMergeNode1);
+  feMerge.appendChild(feMergeNode2);
+  filter.appendChild(feGaussian);
+  filter.appendChild(feMerge);
+  defs.appendChild(filter);
+
+  // Linear gradient for border
+  const linGrad = document.createElementNS(ns, 'linearGradient');
+  linGrad.setAttribute('id', gradId);
+  linGrad.setAttribute('x1', '0%'); linGrad.setAttribute('y1', '0%');
+  linGrad.setAttribute('x2', '100%'); linGrad.setAttribute('y2', '100%');
+  const stop1 = document.createElementNS(ns, 'stop');
+  stop1.setAttribute('offset', '0%');
+  stop1.setAttribute('stop-color', `hsl(${hue},100%,65%)`);
+  const stop2 = document.createElementNS(ns, 'stop');
+  stop2.setAttribute('offset', '50%');
+  stop2.setAttribute('stop-color', `hsl(${hue2},100%,65%)`);
+  const stop3 = document.createElementNS(ns, 'stop');
+  stop3.setAttribute('offset', '100%');
+  stop3.setAttribute('stop-color', `hsl(${hue3},100%,65%)`);
+  linGrad.appendChild(stop1);
+  linGrad.appendChild(stop2);
+  linGrad.appendChild(stop3);
+  defs.appendChild(linGrad);
+  svgOverlay.appendChild(defs);
+
+  // Outer glow rect
+  const glowRect = document.createElementNS(ns, 'rect');
+  glowRect.setAttribute('x', rx - 2); glowRect.setAttribute('y', ry - 2);
+  glowRect.setAttribute('width', rw + 4); glowRect.setAttribute('height', rh + 4);
+  glowRect.setAttribute('fill', 'none');
+  glowRect.setAttribute('stroke', `hsl(${hue},100%,70%)`);
+  glowRect.setAttribute('stroke-width', '3');
+  glowRect.setAttribute('filter', 'url(#glow)');
+  glowRect.setAttribute('opacity', '0.8');
+  svgOverlay.appendChild(glowRect);
+
+  // Main border rect
+  const borderRect = document.createElementNS(ns, 'rect');
+  borderRect.setAttribute('x', rx); borderRect.setAttribute('y', ry);
+  borderRect.setAttribute('width', rw); borderRect.setAttribute('height', rh);
+  borderRect.setAttribute('fill', 'none');
+  borderRect.setAttribute('stroke', `url(#${gradId})`);
+  borderRect.setAttribute('stroke-width', '2');
+  svgOverlay.appendChild(borderRect);
+
+  // Scanline flicker inside
+  const scanCount = 6;
+  for (let s = 0; s < scanCount; s++) {
+    const sy2 = ry + (s / scanCount) * rh + ((tick * 2) % (rh / scanCount));
+    if (sy2 > ry + rh) continue;
+    const scanLine = document.createElementNS(ns, 'line');
+    scanLine.setAttribute('x1', rx); scanLine.setAttribute('y1', sy2);
+    scanLine.setAttribute('x2', rx + rw); scanLine.setAttribute('y2', sy2);
+    scanLine.setAttribute('stroke', `hsla(${hue},100%,80%,0.08)`);
+    scanLine.setAttribute('stroke-width', '1');
+    svgOverlay.appendChild(scanLine);
+  }
+
+  // Corner brackets - L-shapes
+  const cornerDefs = [
+    { x: rx, y: ry, dx: 1, dy: 1 },
+    { x: rx + rw, y: ry, dx: -1, dy: 1 },
+    { x: rx + rw, y: ry + rh, dx: -1, dy: -1 },
+    { x: rx, y: ry + rh, dx: 1, dy: -1 },
+  ];
+  const cs = 20;
+  cornerDefs.forEach(({ x, y, dx, dy }) => {
+    const g = document.createElementNS(ns, 'g');
+    g.setAttribute('filter', 'url(#glow)');
+
+    const h1 = document.createElementNS(ns, 'line');
+    h1.setAttribute('x1', x); h1.setAttribute('y1', y);
+    h1.setAttribute('x2', x + dx * cs); h1.setAttribute('y2', y);
+    h1.setAttribute('stroke', `hsl(${hue3},100%,80%)`);
+    h1.setAttribute('stroke-width', '3');
+    h1.setAttribute('stroke-linecap', 'round');
+
+    const v1 = document.createElementNS(ns, 'line');
+    v1.setAttribute('x1', x); v1.setAttribute('y1', y);
+    v1.setAttribute('x2', x); v1.setAttribute('y2', y + dy * cs);
+    v1.setAttribute('stroke', `hsl(${hue3},100%,80%)`);
+    v1.setAttribute('stroke-width', '3');
+    v1.setAttribute('stroke-linecap', 'round');
+
+    // Corner dot
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', x); dot.setAttribute('cy', y); dot.setAttribute('r', '4');
+    dot.setAttribute('fill', `hsl(${hue3},100%,90%)`);
+
+    g.appendChild(h1); g.appendChild(v1); g.appendChild(dot);
+    svgOverlay.appendChild(g);
+  });
+}
+
+function hue2rgb(h) {
+  h = h % 360;
+  const s = 1, l = 0.6;
+  const c = (1 - Math.abs(2*l - 1)) * s;
+  const x = c * (1 - Math.abs((h/60) % 2 - 1));
+  const m = l - c/2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r=c; g=x; }
+  else if (h < 120) { r=x; g=c; }
+  else if (h < 180) { g=c; b=x; }
+  else if (h < 240) { g=x; b=c; }
+  else if (h < 300) { r=x; b=c; }
+  else { r=c; b=x; }
+  return [(r+m)*255, (g+m)*255, (b+m)*255];
+}
+
+// MediaPipe Hands setup
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.7,
+  minTrackingConfidence: 0.6,
+});
+
+hands.onResults((results) => {
+  lastResults = results;
+
+  let leftHand = null, rightHand = null;
+
+  if (results.multiHandLandmarks && results.multiHandedness) {
+    results.multiHandedness.forEach((hand, i) => {
+      const lm = results.multiHandLandmarks[i];
+      // MediaPipe labels are from camera's perspective, mirrored display flips left/right
+      if (hand.label === 'Left') rightHand = lm;
+      else leftHand = lm;
+    });
+  }
+
+  if (leftHand && rightHand) {
+    // Mirror x coords (since we mirror the display)
+    const mirrorX = (x) => 1 - x;
+
+    const li = { x: mirrorX(leftHand[TIP_INDEX].x) * W, y: leftHand[TIP_INDEX].y * H };
+    const lt = { x: mirrorX(leftHand[TIP_THUMB].x) * W, y: leftHand[TIP_THUMB].y * H };
+    const ri = { x: mirrorX(rightHand[TIP_INDEX].x) * W, y: rightHand[TIP_INDEX].y * H };
+    const rt = { x: mirrorX(rightHand[TIP_THUMB].x) * W, y: rightHand[TIP_THUMB].y * H };
+
+    // Update smoothers
+    const update = (idx, pt) => ({
+      x: smoothers[idx].x.update(pt.x),
+      y: smoothers[idx].y.update(pt.y)
+    });
+
+    corners = {
+      lIdx: update(0, li),
+      lThumb: update(1, lt),
+      rIdx: update(2, ri),
+      rThumb: update(3, rt),
+    };
+  } else {
+    // Fade out corners
+    corners = null;
+  }
+});
+
+// Camera
+const camera = new Camera(video, {
+  onFrame: async () => {
+    await hands.send({ image: video });
+  },
+  width: 1280,
+  height: 720
+});
+camera.start().then(() => {
+  video.style.display = 'block';
+  drawLoop();
+});
+</script>
+</body>
+</html>
